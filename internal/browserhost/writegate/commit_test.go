@@ -153,3 +153,63 @@ func TestCommitStoreNotePreservesIncomingApprovedAt(t *testing.T) {
 	require.NotNil(t, points[0].ApprovedAt)
 	assert.True(t, approvedAt.Equal(*points[0].ApprovedAt))
 }
+
+// Approving from another DAG replaces an existing commit point's recorded
+// actions and example with the source point's, while keeping unmatched
+// approved points approved.
+func TestCommitStoreApproveUpdatesExistingPoint(t *testing.T) {
+	t.Parallel()
+
+	store := writegate.NewCommitStore(t.TempDir())
+	oldSave := writegate.CommitPoint{
+		Key:       "k1",
+		Op:        1,
+		Operation: "Click Save",
+		Signature: "POST https://x/deals? {amount}",
+		Actions:   json.RawMessage(`[{"selector":"xpath=/old-save"}]`),
+		Example:   &writegate.Event{URL: "https://x/deals/old"},
+	}
+	other := writegate.CommitPoint{
+		Key:       "k2",
+		Op:        2,
+		Operation: "Click Other",
+		Signature: "POST https://x/other? {id}",
+		Actions:   json.RawMessage(`[{"selector":"xpath=/other-old"}]`),
+	}
+	require.NoError(t, store.Note(t.Context(), "orders", "shop", oldSave, other))
+	_, err := store.Approve(t.Context(), "orders", "shop", nil, func(p writegate.CommitPoint) bool { return p.Key == "k2" }, time.Now())
+	require.NoError(t, err)
+
+	newSave := writegate.CommitPoint{
+		Key:       "k1",
+		Op:        1,
+		Operation: "Click Save",
+		Signature: "POST https://x/deals? {amount}",
+		Actions:   json.RawMessage(`[{"selector":"xpath=/new-save"}]`),
+		Example:   &writegate.Event{URL: "https://x/deals/new"},
+	}
+	newOther := other
+	newOther.Actions = json.RawMessage(`[{"selector":"xpath=/other-new"}]`)
+
+	approved, err := store.Approve(
+		t.Context(),
+		"orders",
+		"shop",
+		[]writegate.CommitPoint{newSave, newOther},
+		func(p writegate.CommitPoint) bool { return p.Key == "k1" },
+		time.Now(),
+	)
+	require.NoError(t, err)
+	require.Len(t, approved, 1)
+	assert.JSONEq(t, `[{"selector":"xpath=/new-save"}]`, string(approved[0].Actions))
+	require.NotNil(t, approved[0].Example)
+	assert.Equal(t, "https://x/deals/new", approved[0].Example.URL)
+
+	points := mustLoad(t, store, "orders", "shop")
+	require.Len(t, points, 2)
+	assert.True(t, points[0].Approved)
+	assert.JSONEq(t, `[{"selector":"xpath=/new-save"}]`, string(points[0].Actions))
+	require.NotNil(t, points[0].Example)
+	assert.Equal(t, "https://x/deals/new", points[0].Example.URL)
+	assert.True(t, points[1].Approved, "unmatched already-approved point stays approved")
+}

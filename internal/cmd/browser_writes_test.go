@@ -62,3 +62,41 @@ func TestBrowserWritesCommands(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, writegate.Allowed(points, "k1"))
 }
+
+// Approving --from-dag updates an existing commit point's recorded actions and
+// example instead of keeping the destination's older recording.
+func TestBrowserWritesApproveFromDAGReplacesExistingActions(t *testing.T) {
+	t.Parallel()
+
+	th := test.SetupCommand(t)
+	store := writegate.NewCommitStore(filepath.Join(th.Config.Paths.DataDir, browserhost.DataDirName))
+	oldPoint := writegate.CommitPoint{
+		Key:       "k1",
+		Op:        1,
+		Operation: "Click Save",
+		Signature: "POST https://books.example.com/api/deals? {amount}",
+		Actions:   json.RawMessage(`[{"selector":"xpath=/old-save"}]`),
+		Example:   &writegate.Event{URL: "https://books.example.com/old"},
+	}
+	rehearsalPoint := writegate.CommitPoint{
+		Key:       "k1",
+		Op:        1,
+		Operation: "Click Save",
+		Signature: "POST https://books.example.com/api/deals? {amount}",
+		Actions:   json.RawMessage(`[{"selector":"xpath=/new-save"}]`),
+		Example:   &writegate.Event{URL: "https://books.example.com/new"},
+	}
+	require.NoError(t, store.Note(th.Context, "orders", "enter", oldPoint))
+	require.NoError(t, store.Note(th.Context, "orders-rehearsal", "enter", rehearsalPoint))
+
+	approved := runWritesCommand(t, th, "approve", "orders", "--from-dag", "orders-rehearsal")
+	assert.Len(t, approved["approved"], 1)
+
+	points, err := store.Load("orders", "enter")
+	require.NoError(t, err)
+	require.Len(t, points, 1)
+	assert.True(t, points[0].Approved)
+	assert.JSONEq(t, `[{"selector":"xpath=/new-save"}]`, string(points[0].Actions))
+	require.NotNil(t, points[0].Example)
+	assert.Equal(t, "https://books.example.com/new", points[0].Example.URL)
+}
