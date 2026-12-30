@@ -19,6 +19,7 @@ import (
 	"github.com/dagucloud/dagu/v3/internal/dagrun"
 	"github.com/dagucloud/dagu/v3/internal/executor/registry"
 	"github.com/dagucloud/dagu/v3/internal/ir"
+	"github.com/dagucloud/dagu/v3/internal/proc"
 	"github.com/dagucloud/dagu/v3/internal/runtime"
 	runtimeexec "github.com/dagucloud/dagu/v3/internal/runtime/executor"
 	"github.com/dagucloud/dagu/v3/internal/service/worker"
@@ -194,6 +195,52 @@ func TestRmLibraryDefinitionClearsItsRecordings(t *testing.T) {
 	steps, err = store(false).Steps("orders")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"login"}, steps, "the namespace's DAG's recordings")
+}
+
+// Deleting a library DAG's definition from one namespace is refused while any
+// namespace has an alive local run of that library DAG, while a namespace's
+// own DAG of the same name does not block it.
+func TestRmLibraryDefinitionRefusesAliveRunInOtherNamespace(t *testing.T) {
+	t.Parallel()
+	h := newNamespacesHome(t)
+	library := h.write(t, "library/trial.yaml", "name: trial\nsteps:\n  - run: echo ok\n")
+
+	acquire := func(namespaceName string, inLibrary bool, runID string) func() {
+		t.Helper()
+		c, err := NewContext(h.command(t, "test", namespaceName), nil)
+		require.NoError(t, err)
+		procs := c.namespaceStores.ProcRepository
+		if inLibrary {
+			_, procs = c.namespaceStores.LibraryRuns()
+		}
+		handle, err := procs.Acquire(context.Background(), "trial", proc.ProcMeta{
+			Name: "trial", DAGRunID: runID, AttemptID: "attempt-1",
+		})
+		require.NoError(t, err)
+		stop := func() { _ = handle.Stop(context.Background()) }
+		t.Cleanup(stop)
+		return stop
+	}
+
+	// A non-library run of the same name in intraday does not block removing the library DAG.
+	acquire("intraday", false, "own-run")
+	_, _, err := h.runDagu(t, []*cobra.Command{Rm()}, "rm", "-d", "-f", "--namespace", "weather", "trial")
+	require.NoError(t, err)
+	assert.NoFileExists(t, library)
+
+	// Recreate the library file and start a library run in intraday, then default.
+	library = h.write(t, "library/trial.yaml", "name: trial\nsteps:\n  - run: echo ok\n")
+	stopIntraday := acquire("intraday", true, "lib-run-intraday")
+
+	_, _, err = h.runDagu(t, []*cobra.Command{Rm()}, "rm", "-d", "-f", "--namespace", "weather", "trial")
+	require.ErrorContains(t, err, "alive process")
+	assert.FileExists(t, library)
+	stopIntraday()
+
+	acquire("default", true, "lib-run-default")
+	_, _, err = h.runDagu(t, []*cobra.Command{Rm()}, "rm", "-d", "-f", "--namespace", "weather", "trial")
+	require.ErrorContains(t, err, "alive process")
+	assert.FileExists(t, library)
 }
 
 // --from-dag names the DAG whose commit points are approved, by its file too:

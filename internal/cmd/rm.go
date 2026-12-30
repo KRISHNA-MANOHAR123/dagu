@@ -5,9 +5,13 @@ package cmd
 
 import (
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
+	"github.com/dagucloud/dagu/v3/internal/namespace"
 	"github.com/dagucloud/dagu/v3/internal/persis"
+	"github.com/dagucloud/dagu/v3/internal/persis/file/namespaceregistry"
 	"github.com/spf13/cobra"
 )
 
@@ -304,17 +308,8 @@ func removeHistory(ctx *Context, opts rmOptions) ([]string, error) {
 // ensureNoActiveRuns refuses to delete the definition of dagName while a run
 // of it is active. library marks a definition in the shared library.
 func ensureNoActiveRuns(ctx *Context, dagName string, library bool) error {
-	if ctx.Persistence.ProcRepository != nil {
-		entries, err := ctx.Persistence.ProcRepository.ListAllEntries(ctx)
-		if err != nil {
-			return fmt.Errorf("failed to check alive processes for %q: %w", dagName, err)
-		}
-
-		for _, entry := range entries {
-			if entry.Fresh && entry.Meta.Name == dagName {
-				return fmt.Errorf("cannot delete definition for %q: DAG has alive process (run-id=%s)", dagName, entry.Meta.DAGRunID)
-			}
-		}
+	if err := ensureNoAliveProcesses(ctx, dagName, library); err != nil {
+		return err
 	}
 
 	if ctx.Persistence.ActiveDistributedRunStore == nil {
@@ -332,6 +327,56 @@ func ensureNoActiveRuns(ctx *Context, dagName string, library bool) error {
 	for _, run := range runs {
 		if run.Status.IsActive() && (library || run.Namespace.ID == namespaceID) && (run.DAGRun.Name == dagName || run.Root.Name == dagName) {
 			return fmt.Errorf("cannot delete definition for %q: DAG has active distributed run (run-id=%s)", dagName, run.DAGRun.ID)
+		}
+	}
+	return nil
+}
+
+// ensureNoAliveProcesses checks for live local runs of dagName in the
+// addressed namespace, and across every namespace's library runs when library
+// is set.
+func ensureNoAliveProcesses(ctx *Context, dagName string, library bool) error {
+	if err := checkAliveProcessesIn(ctx, ctx.Persistence.ProcRepository, dagName); err != nil {
+		return err
+	}
+	if !library || ctx.Config == nil || ctx.Config.Paths.DataDir == "" {
+		return nil
+	}
+	namespaces, err := namespaceregistry.New(ctx.Config.Paths.DataDir).List(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to list namespaces for %q: %w", dagName, err)
+	}
+	if !slices.ContainsFunc(namespaces, func(p namespace.Namespace) bool {
+		return strings.EqualFold(p.Name, namespace.DefaultName)
+	}) {
+		namespaces = append(namespaces, defaultNamespace())
+	}
+	for _, p := range namespaces {
+		if ctx.Persistence.ProcRepository != nil && strings.EqualFold(p.Name, ctx.namespace.Name) {
+			continue
+		}
+		libPaths, err := ctx.Config.LibraryPaths(p.Name)
+		if err != nil {
+			return err
+		}
+		if err := checkAliveProcessesIn(ctx, ctx.procRepositoryIn(libPaths.ProcDir), dagName); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkAliveProcessesIn(ctx *Context, procs *persis.ProcRepository, dagName string) error {
+	if procs == nil {
+		return nil
+	}
+	entries, err := procs.ListAllEntries(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to check alive processes for %q: %w", dagName, err)
+	}
+	for _, entry := range entries {
+		if entry.Fresh && entry.Meta.Name == dagName {
+			return fmt.Errorf("cannot delete definition for %q: DAG has alive process (run-id=%s)", dagName, entry.Meta.DAGRunID)
 		}
 	}
 	return nil
